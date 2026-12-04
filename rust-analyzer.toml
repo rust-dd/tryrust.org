@@ -1,2 +1,2 @@
 [rustfmt]
-overrideCommand = ["rustfmt", "--edition", "2021"]
+overrideCommand = ["topcoat", "fmt", "--stdin", "--rustfmt"]

@@ -10,41 +10,23 @@ Welcome to the interactive tutorial project, [tryrust.org](https://tryrust.org),
 
 ## Tech Stack
 
-- **Frontend & Backend:** [Dioxus](https://dioxuslabs.com) 0.7 (fullstack, Rust + WASM)
-- **Styling:** [Tailwind CSS](https://tailwindcss.com) v4
-- **Package Manager:** Yarn
+- **Framework:** [Topcoat](https://github.com/tokio-rs/topcoat) 0.12: server-rendered pages, shards for the terminal and exercise list, procedures that compile and run the code
+- **Styling:** [Tailwind CSS](https://tailwindcss.com) v3, prebuilt into `assets/tailwind.css` (`npx tailwindcss@3 -i tailwind.css -o assets/tailwind.css` after changing classes)
 - **Rust Edition:** 2024
 
 ## Running the project
 
-Install dependencies:
-
 ```bash
-yarn install
-cargo install dioxus-cli
+cargo install topcoat-cli --locked
+topcoat dev
 ```
 
-Run the dev server (Tailwind CSS is automatically handled by `dx` via `asset!()`):
+The server listens on `HOST`/`PORT` (`127.0.0.1:3000` by default). Visitors' code runs with `cargo run` in a throwaway crate under `sessions/`, so `cargo` and `rustfmt` must be on the `PATH`. Builds run one at a time, each stops after 30 seconds, and sessions idle for an hour are deleted.
+
+## Build
 
 ```bash
-dx serve
+topcoat asset bundle --release
 ```
 
-## Compiling for Release
-
-```bash
-dx build --release --platform fullstack
-```
-
-## Docker
-
-Build and run the Docker image:
-
-```bash
-docker build . -t tryrust
-docker run -p 8080:8080 tryrust
-```
-
-## Inspiration
-
-The site was inspired by [tryclojure.org](https://tryclojure.org) and [tryhaskell.org](https://tryhaskell.org).
+This writes `target/release/tryrust` and its asset bundle in `target/release/assets`. Deploy both together with `public/`; the `Dockerfile` does exactly that.
