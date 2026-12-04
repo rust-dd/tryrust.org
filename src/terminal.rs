@@ -1,214 +1,291 @@
-use dioxus::prelude::*;
+use topcoat::{
+    Result,
+    context::Cx,
+    runtime::{Event, Signal, procedure, record, shard},
+    view::{View, component, view},
+};
 
-use crate::exercises::EXERCISES;
-use crate::server::compile;
+use crate::{app::State, exercises::EXERCISES, sandbox};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum TerminalEntry {
-    Input(String),
-    Success(String),
-    Error(String),
-    System(String),
+const MAX_ENTRIES: usize = 200;
+const MAX_COMMANDS: usize = 100;
+
+/// One line of terminal output; `kind` is `input`, `success`, `error` or `system`.
+#[record]
+#[derive(Clone)]
+pub struct Entry {
+    pub kind: String,
+    pub text: String,
 }
 
-#[component]
-pub fn Terminal(
-    session_id: Signal<String>,
-    exercise_idx: Signal<usize>,
-    step_idx: Signal<usize>,
-    code_input: Signal<String>,
-) -> Element {
-    let mut history: Signal<Vec<TerminalEntry>> = use_signal(Vec::new);
-    let mut is_compiling = use_signal(|| false);
-    let mut cmd_history: Signal<Vec<String>> = use_signal(Vec::new);
-    let mut history_pos: Signal<Option<usize>> = use_signal(|| None);
-
-    let submit = move |()| async move {
-        let code = code_input.read().trim().to_string();
-        if code.is_empty() || *is_compiling.read() {
-            return;
+impl Entry {
+    fn new(kind: &str, text: impl Into<String>) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            text: text.into(),
         }
+    }
+}
 
-        // Add to command history
-        cmd_history.write().push(code.clone());
-        history_pos.set(None);
+/// The terminal after running one command.
+#[record]
+#[derive(Clone)]
+pub struct Turn {
+    pub session: String,
+    pub exercise: usize,
+    pub step: usize,
+    pub entries: Vec<Entry>,
+    pub commands: Vec<String>,
+}
 
-        // Handle "clear" command
-        if code.to_lowercase() == "clear" {
-            history.write().clear();
-            code_input.set(String::new());
-            return;
-        }
+fn keep_last<T>(items: &mut Vec<T>, max: usize) {
+    if items.len() > max {
+        items.drain(..items.len() - max);
+    }
+}
 
-        let sid = session_id.read().clone();
-        if sid.is_empty() {
-            return;
-        }
+/// Runs a command typed into the terminal and advances the exercise when it matches the current step.
+#[procedure("/api/terminal")]
+async fn submit(
+    cx: &Cx,
+    session: String,
+    exercise: usize,
+    step: usize,
+    mut entries: Vec<Entry>,
+    mut commands: Vec<String>,
+    code: String,
+) -> Result<Turn> {
+    let code = code.trim().to_owned();
+    let mut turn_exercise = exercise.min(EXERCISES.len());
+    let mut turn_step = step;
+    commands.push(code.clone());
+    keep_last(&mut commands, MAX_COMMANDS);
 
-        history.write().push(TerminalEntry::Input(code.clone()));
-        code_input.set(String::new());
-        is_compiling.set(true);
+    if code.eq_ignore_ascii_case("clear") {
+        return Ok(Turn {
+            session,
+            exercise: turn_exercise,
+            step: turn_step,
+            entries: Vec::new(),
+            commands,
+        });
+    }
 
-        match compile(sid, code.clone()).await {
-            Ok(response) => {
-                let trimmed = response.trim().to_string();
-                let is_error = trimmed.contains("error");
-                if is_error {
-                    history.write().push(TerminalEntry::Error(trimmed));
-                } else {
-                    if !trimmed.is_empty() {
-                        history.write().push(TerminalEntry::Success(trimmed));
-                    } else {
-                        history.write().push(TerminalEntry::Success("OK".into()));
-                    }
-                    // Check exercise progress
-                    let ex_i = *exercise_idx.read();
-                    let st_i = *step_idx.read();
-                    if ex_i < EXERCISES.len() {
-                        let exercise = &EXERCISES[ex_i];
-                        if st_i < exercise.steps.len() && code == exercise.steps[st_i].code {
-                            if st_i + 1 < exercise.steps.len() {
-                                step_idx.set(st_i + 1);
-                            } else {
-                                step_idx.set(0);
-                                exercise_idx.set(ex_i + 1);
-                                history.write().push(TerminalEntry::System(
-                                    format!("Exercise complete: {}", exercise.title),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                history
-                    .write()
-                    .push(TerminalEntry::Error(format!("{e}")));
-            }
-        }
-
-        is_compiling.set(false);
-        document::eval("setTimeout(()=>{let e=document.getElementById('term-out');if(e)e.scrollTop=e.scrollHeight;document.getElementById('code-input')?.focus()},30)");
-    };
-
-    let compiling = *is_compiling.read();
-
-    rsx! {
-        div { class: "flex flex-col h-full bg-[#060606]",
-
-            // Terminal output
-            div {
-                id: "term-out",
-                class: "flex-1 overflow-y-auto p-4 font-mono text-[13px] leading-relaxed",
-
-                // Welcome
-                if history.read().is_empty() {
-                    div { class: "flex flex-col gap-2 mb-4 fade-in",
-                        div { class: "flex items-center gap-2 mb-1",
-                            span { class: "text-[#fbdc8ecc] text-lg font-bold", ">" }
-                            span { class: "text-zinc-400 font-semibold", "Try Rust" }
-                            span { class: "text-zinc-700 text-[11px]", "v1.0" }
-                        }
-                        span { class: "text-zinc-600 text-[12px]", "Interactive Rust tutorial in your browser." }
-                        span { class: "text-zinc-700 text-[12px]", "Click a code snippet on the right, or type below." }
-                        div { class: "flex gap-3 mt-1",
-                            span { class: "text-zinc-700 text-[11px]", "arrow-up/down history" }
-                            span { class: "text-zinc-800", "\u{00b7}" }
-                            span { class: "text-zinc-700 text-[11px]", "\"clear\" to reset" }
-                        }
-                    }
-                }
-
-                for (i, entry) in history.read().iter().enumerate() {
-                    match entry {
-                        TerminalEntry::Input(t) => rsx! {
-                            div { key: "{i}", class: "flex gap-2 py-0.5",
-                                span { class: "text-[#fbdc8eb3] select-none shrink-0 font-bold", ">" }
-                                span { class: "text-zinc-200", "{t}" }
-                            }
-                        },
-                        TerminalEntry::Success(t) => rsx! {
-                            div { key: "{i}", class: "flex gap-2 py-0.5",
-                                span { class: "text-[#4cf490b3] select-none shrink-0", "~" }
-                                span { class: "text-[#4cf490b3]", "{t}" }
-                            }
-                        },
-                        TerminalEntry::Error(t) => rsx! {
-                            div { key: "{i}", class: "flex gap-2 py-0.5",
-                                span { class: "text-[#ff4c4cb3] select-none shrink-0", "!" }
-                                span { class: "text-[#ff4c4cb3]", "{t}" }
-                            }
-                        },
-                        TerminalEntry::System(t) => rsx! {
-                            div { key: "{i}", class: "flex gap-2 py-0.5 celebrate",
-                                span { class: "text-[#fbdc8eb3] select-none shrink-0", "*" }
-                                span { class: "text-[#fbdc8ecc] font-medium", "{t}" }
-                            }
-                        },
-                    }
-                }
-            }
-
-            // Input bar
-            div { class: "flex items-center gap-2 px-4 py-2.5 border-t border-white/[0.06] bg-white/[0.02]",
-                span { class: "text-[#fbdc8e99] font-mono text-sm select-none shrink-0 font-bold", ">" }
-                input {
-                    id: "code-input",
-                    r#type: "text",
-                    autocomplete: "off",
-                    spellcheck: "false",
-                    autofocus: true,
-                    disabled: compiling,
-                    class: "flex-1 bg-transparent outline-none text-zinc-200 font-mono text-[13px] placeholder:text-zinc-700 caret-[#fbdc8e]",
-                    placeholder: if compiling { "Compiling..." } else { "Type Rust code..." },
-                    value: "{code_input}",
-                    oninput: move |e| { code_input.set(e.value()); },
-                    onkeydown: move |e| {
-                        match e.key() {
-                            Key::Enter => {
-                                let val = code_input.read().clone();
-                                if !val.trim().is_empty() && !compiling {
-                                    spawn(submit(()));
-                                }
-                            }
-                            Key::ArrowUp => {
-                                e.prevent_default();
-                                let hist = cmd_history.read();
-                                if hist.is_empty() { return; }
-                                let pos = match *history_pos.read() {
-                                    Some(p) if p > 0 => p - 1,
-                                    Some(0) => 0,
-                                    None => hist.len() - 1,
-                                    _ => 0,
-                                };
-                                code_input.set(hist[pos].clone());
-                                drop(hist);
-                                history_pos.set(Some(pos));
-                            }
-                            Key::ArrowDown => {
-                                e.prevent_default();
-                                let pos = *history_pos.read();
-                                if let Some(p) = pos {
-                                    let hist = cmd_history.read();
-                                    if p + 1 < hist.len() {
-                                        code_input.set(hist[p + 1].clone());
-                                        drop(hist);
-                                        history_pos.set(Some(p + 1));
-                                    } else {
-                                        drop(hist);
-                                        code_input.set(String::new());
-                                        history_pos.set(None);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    },
-                }
-                if compiling {
-                    div { class: "w-3.5 h-3.5 border-[1.5px] border-[#fbdc8e4d] border-t-[#fbdc8e] rounded-full animate-spin shrink-0" }
-                }
+    entries.push(Entry::new("input", code.clone()));
+    let (session, dir) = sandbox::ensure_session(&session).await?;
+    let outcome = sandbox::run_step(&dir, &code).await?;
+    let text = outcome.text.trim().to_owned();
+    if text.contains("error") {
+        entries.push(Entry::new("error", text));
+    } else {
+        entries.push(Entry::new(
+            "success",
+            if text.is_empty() { "OK".to_owned() } else { text },
+        ));
+        if let Some(current) = EXERCISES.get(turn_exercise)
+            && current
+                .steps
+                .get(turn_step)
+                .is_some_and(|expected| expected.code == code)
+        {
+            if turn_step + 1 < current.steps.len() {
+                turn_step += 1;
+            } else {
+                turn_step = 0;
+                turn_exercise += 1;
+                entries.push(Entry::new("system", format!("Exercise complete: {}", current.title)));
             }
         }
     }
+    keep_last(&mut entries, MAX_ENTRIES);
+    Ok(Turn {
+        session,
+        exercise: turn_exercise,
+        step: turn_step,
+        entries,
+        commands,
+    })
+}
+
+#[component]
+pub async fn terminal(cx: &Cx, state: &State) -> Result<impl View> {
+    let State {
+        session,
+        exercise,
+        step,
+        entries,
+        commands,
+        input,
+        busy,
+        ..
+    } = state.clone();
+    let cursor = topcoat::runtime::signal(cx, || None::<usize>);
+
+    Ok(view! {
+        <div class="flex flex-col h-full bg-[#060606]">
+            terminal_output(entries: entries.clone())
+            <div
+                class="flex items-center gap-2 px-4 py-2.5 border-t border-white/[0.06] bg-white/[0.02]"
+            >
+                <span
+                    class="text-[#fbdc8e99] font-mono text-sm select-none shrink-0 font-bold"
+                >
+                    ">"
+                </span>
+                <input
+                    id="code-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    autofocus=""
+                    class="flex-1 bg-transparent outline-none text-zinc-200 font-mono text-[13px] placeholder:text-zinc-700 caret-[#fbdc8e]"
+                    :disabled=$(busy.get())
+                    :placeholder=$(if busy.get() {
+                        "Compiling..."
+                    } else {
+                        "Type Rust code..."
+                    })
+                    :value=$(input.get())
+                    @input=$(|e: Event| input.set(e.target.value))
+                    @keydown=$(async |e: Event| {
+                        // `return` inside these closures only leaves the enclosing `if`, so branches nest instead.
+                        if e.key == "Enter" {
+                            let code = input.get();
+                            let ready = if busy.get() {
+                                false
+                            } else {
+                                !code.trim().is_empty()
+                            };
+                            if ready {
+                                busy.set(true);
+                                input.set("".to_owned());
+                                cursor.set(None);
+                                let turn = submit(
+                                    session.get(),
+                                    exercise.get(),
+                                    step.get(),
+                                    entries.get(),
+                                    commands.get(),
+                                    code,
+                                ).await;
+                                session.set(turn.session);
+                                exercise.set(turn.exercise);
+                                step.set(turn.step);
+                                entries.set(turn.entries);
+                                commands.set(turn.commands);
+                                busy.set(false);
+                                raw!("focusCodeInput()");
+                            }
+                        } else if e.key == "ArrowUp" {
+                            e.prevent_default();
+                            let count = commands.read().len();
+                            if count > 0 {
+                                let position = if cursor.get().is_some() {
+                                    let current = cursor.get().unwrap();
+                                    if current > 0 { current - 1 } else { 0 }
+                                } else {
+                                    count - 1
+                                };
+                                input.set(commands.read().index(position).to_owned());
+                                cursor.set(Some(position));
+                            }
+                        } else if e.key == "ArrowDown" {
+                            if cursor.get().is_some() {
+                                e.prevent_default();
+                                let next = cursor.get().unwrap() + 1;
+                                if next < commands.read().len() {
+                                    input.set(commands.read().index(next).to_owned());
+                                    cursor.set(Some(next));
+                                } else {
+                                    input.set("".to_owned());
+                                    cursor.set(None);
+                                }
+                            }
+                        }
+                    })
+                >
+                <div
+                    class="w-3.5 h-3.5 border-[1.5px] border-[#fbdc8e4d] border-t-[#fbdc8e] rounded-full animate-spin shrink-0"
+                    :hidden=$(!busy.get())
+                ></div>
+            </div>
+        </div>
+    })
+}
+
+/// The scrollback, re-rendered on the server whenever a command adds to it.
+#[shard("/shard/terminal")]
+async fn terminal_output(cx: &Cx, entries: Signal<Vec<Entry>>) -> Result<impl View> {
+    let entries = entries.get();
+    Ok(view! {
+        <div
+            id="term-out"
+            class="flex-1 overflow-y-auto p-4 font-mono text-[13px] leading-relaxed"
+        >
+            if entries.is_empty() {
+                <div class="flex flex-col gap-2 mb-4 fade-in">
+                    <div class="flex items-center gap-2 mb-1">
+                        <span class="text-[#fbdc8ecc] text-lg font-bold">">"</span>
+                        <span class="text-zinc-400 font-semibold">"Try Rust"</span>
+                        <span class="text-zinc-700 text-[11px]">"v1.0"</span>
+                    </div>
+                    <span class="text-zinc-600 text-[12px]">
+                        "Interactive Rust tutorial in your browser."
+                    </span>
+                    <span class="text-zinc-700 text-[12px]">
+                        "Click a code snippet on the right, or type below."
+                    </span>
+                    <div class="flex gap-3 mt-1">
+                        <span class="text-zinc-700 text-[11px]">
+                            "arrow-up/down history"
+                        </span>
+                        <span class="text-zinc-800">"·"</span>
+                        <span class="text-zinc-700 text-[11px]">
+                            "\"clear\" to reset"
+                        </span>
+                    </div>
+                </div>
+            }
+            for entry in &entries {
+                match entry.kind.as_str() {
+                    "input" => {
+                        <div class="flex gap-2 py-0.5">
+                            <span
+                                class="text-[#fbdc8eb3] select-none shrink-0 font-bold"
+                            >
+                                ">"
+                            </span>
+                            <span class="text-zinc-200">(&entry.text)</span>
+                        </div>
+                    }
+                    "error" => {
+                        <div class="flex gap-2 py-0.5">
+                            <span class="text-[#ff4c4cb3] select-none shrink-0">
+                                "!"
+                            </span>
+                            <span class="text-[#ff4c4cb3]">(&entry.text)</span>
+                        </div>
+                    }
+                    "system" => {
+                        <div class="flex gap-2 py-0.5 celebrate">
+                            <span class="text-[#fbdc8eb3] select-none shrink-0">
+                                "*"
+                            </span>
+                            <span class="text-[#fbdc8ecc] font-medium">
+                                (&entry.text)
+                            </span>
+                        </div>
+                    }
+                    _ => {
+                        <div class="flex gap-2 py-0.5">
+                            <span class="text-[#4cf490b3] select-none shrink-0">
+                                "~"
+                            </span>
+                            <span class="text-[#4cf490b3]">(&entry.text)</span>
+                        </div>
+                    }
+                }
+            }
+        </div>
+    })
 }
